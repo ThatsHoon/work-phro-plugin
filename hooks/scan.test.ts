@@ -52,7 +52,9 @@ const DB = '/home/.claude/phro-learning/terms.json'
 /** A machine with one project, two sessions of it (a fork among them), a subagent run, and a few files. */
 function machine(on: Parameters<Parameters<typeof test>[1]>[1]) {
   const at = (path: string) => path.replace(/^[A-Za-z]:/, '').replaceAll('\\', '/')
-  const T = '/home/.claude/projects/C--w' // the session folder C:\w, as Claude Code names its transcript folder
+  // the session folder /w, as Claude Code names its transcript folder. A POSIX root: the test kit resolves a path as the
+  // host does, so on Linux a Windows path such as C:\w is relative and lands under the test's own folder
+  const T = '/home/.claude/projects/-w'
   const files = new Map<string, string>([
     [`${T}/s1.jsonl`, [said('We use RAG with LoRA.', '2026-02-01T00:00:00Z'), said('RAG again.', '2026-02-02T00:00:00Z')].join('\n') + '\n'],
     [`${T}/fork.jsonl`, said('The fork brought up MLflow.', '2026-02-03T00:00:00Z') + '\n'],
@@ -74,8 +76,8 @@ function machine(on: Parameters<Parameters<typeof test>[1]>[1]) {
   }
   on('command.register', () => ({ value: { command: 'phro-learn' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: 'C:\\w' }) as never)
-  on('session.root', () => ({ value: 'C:\\w' }) as never)
+  on('session.cwd', () => ({ value: '/w' }) as never)
+  on('session.root', () => ({ value: '/w' }) as never)
   on('ui.toast', () => ({ value: undefined }))
   on('ui.invalidate', () => ({ value: undefined }) as never)
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home' : undefined }))
@@ -130,7 +132,7 @@ test('the first scan reads every session and fork and the project files, once; a
   mock.store(on)
   const clock = mock.clock(on)
   const m = machine(on)
-  await $.session.start({ cwd: 'C:\\w', surface: 'desktop', isInteractive: true })
+  await $.session.start({ cwd: '/w', surface: 'desktop', isInteractive: true })
 
   // a model, a plugin or a schedule cannot start it
   for (const kind of ['plugin', 'peer', 'scheduled-trigger', 'unclassified']) expect(await run($, clock, kind)).toContain('/phro-learn scan')
@@ -160,7 +162,7 @@ test('another session claiming at the same time, a run left unfinished or an unr
   mock.store(on)
   const clock = mock.clock(on)
   const m = machine(on)
-  await $.session.start({ cwd: 'C:\\w', surface: 'desktop', isInteractive: true })
+  await $.session.start({ cwd: '/w', surface: 'desktop', isInteractive: true })
 
   // a second session writes its claim over this one's while this one waits
   const busy = await run($, clock, 'composer', () => {

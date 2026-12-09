@@ -6,7 +6,8 @@ const PANE = {
   props: { title: 'phro-learn', isFocused: false, bodyColumns: 60, placement: 'dock' },
 } as never
 
-test('the pane draws on every surface with input, empty search or not', async $ => {
+// the Korean text below needs the Korean language: chosen here, not left to the host's locale
+test('the pane draws on every surface with input, empty search or not', { options: { language: 'ko' } }, async $ => {
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ plugin: 'phro-learn', surface, ...(PANE as object) } as never)
     expect(await ui.find({ type: 'Text', text: /아직 용어가 없습니다/ })).toBeDefined()
