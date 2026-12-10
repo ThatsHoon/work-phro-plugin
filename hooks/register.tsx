@@ -242,6 +242,28 @@ export function enqueue(db: TermsDb, text: string, now: string, skip?: (word: st
   return fresh.length ? { ...db, pending: [...db.pending, ...fresh] } : db
 }
 
+/**
+ * Terms the service already has that an answer names again, queued to go up once per term a day, so the service knows
+ * when the member last met each one. Like a new word, only the word goes; the sentence stays on this PC.
+ */
+export function metAgain(db: TermsDb, text: string, now: string, day: string, skip?: (word: string) => boolean, project?: string): TermsDb {
+  // The member's own terms are matched by name, not by candidate shape: a plain word ("Kubernetes") is never a candidate
+  const body = prose(text)
+  const going = new Set(db.pending.map(p => p.key))
+  const met = { ...db.met }
+  const up: Pending[] = []
+  // ponytail: one scan of the answer per held term; build one matcher when a member holds tens of thousands
+  for (const t of db.terms) {
+    if (!t.id || t.status === 'removed' || met[t.key] === day || going.has(t.key) || skip?.(t.term)) continue
+    if (![t.term, ...t.aliases].some(name => hasName(body, name))) continue
+    met[t.key] = day
+    going.add(t.key)
+    up.push({ word: t.term, key: t.key, context: '', seen: now, up: true, ...(project ? { p: project } : {}) })
+  }
+  const room = MAX_PENDING - db.pending.length
+  return up.length && room > 0 ? { ...db, met, pending: [...db.pending, ...up.slice(0, room)] } : db
+}
+
 /** A full batch is waiting, or the oldest candidate has waited long enough (a day for the local judge). */
 export function due(db: TermsDb, nowMs: number, min = BATCH, waitMs = MAX_WAIT_MS): boolean {
   const oldest = db.pending[0]
@@ -366,7 +388,7 @@ async function dbPath($: EngineInterface): Promise<string> {
 /** Older files carried `isDone` instead of `status`, and no queue. */
 type StoredTerm = Omit<Term, 'status'> & { status?: Status; isDone?: boolean }
 
-export function migrate(raw: { terms?: StoredTerm[]; ignored?: string[]; pending?: Pending[]; cloud?: Cloud; account?: string; uploadAsked?: string }): TermsDb {
+export function migrate(raw: { terms?: StoredTerm[]; ignored?: string[]; pending?: Pending[]; cloud?: Cloud; account?: string; uploadAsked?: string; met?: Record<string, string> }): TermsDb {
   // keys written under an older normalize() take the current one; the old keys stay as names, so nothing seen is new
   const again = (keys: string[]) => [...new Set([...keys, ...keys.map(normalize)])]
   const terms = (raw.terms ?? []).map(({ isDone, status, ...t }): Term => {
@@ -387,6 +409,7 @@ export function migrate(raw: { terms?: StoredTerm[]; ignored?: string[]; pending
     ...(raw.cloud ? { cloud: raw.cloud } : {}),
     ...(raw.account ? { account: raw.account } : {}),
     ...(raw.uploadAsked ? { uploadAsked: raw.uploadAsked } : {}),
+    ...(raw.met ? { met: raw.met } : {}),
   }
 }
 
@@ -477,11 +500,15 @@ function collect($: EngineInterface, text: string): Promise<number> {
     const mask = (await auth($)) ? await masks($) : undefined
     if (mask?.isOff) return 0
     const db = await load($)
-    const next = enqueue(db, text, new Date(await $.clock.now()).toISOString(), mask && (w => isSecretLike(w) || mask.keys.has(normalize(w))),
-      mask && (await catalogNames($)), mask?.project)
+    const now = new Date(await $.clock.now())
+    const skip = mask && ((w: string) => isSecretLike(w) || mask.keys.has(normalize(w)))
+    const names = mask && (await catalogNames($))
+    const asked = enqueue(db, text, now.toISOString(), skip, names, mask?.project)
+    // connected: the terms the service has that this answer names again go up too
+    const next = mask ? metAgain(asked, text, now.toISOString(), now.toLocaleDateString('sv'), skip, mask.project) : asked
     if (next === db) return 0
     await save($, next)
-    return next.pending.length - db.pending.length
+    return asked.pending.length - db.pending.length     // new words only; a term met again is not news
   })
 }
 

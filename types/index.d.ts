@@ -55,6 +55,8 @@ export type TermsDb = {
   account?: string
   /** the account for which the member answered whether to upload this PC's local terms */
   uploadAsked?: string
+  /** the local day (YYYY-MM-DD) each held term was last reported as met again, by key: once a day at most */
+  met?: Record<string, string>
 }
 
 /** What the pane's head line shows in cloud mode, and where the glossary sync stands. */

@@ -12,6 +12,7 @@ import {
   localLang,
   logCall,
   merge,
+  metAgain,
   migrate,
   normalize,
   parseReply,
@@ -220,3 +221,17 @@ test('search matches term, meaning, example and other names; order sorts by time
   expect(names(visible(list, 'done', 'ci', 'time'))).toEqual(['CI'])
 })
 
+
+test('a term the service has goes up again when an answer names it, once a day, and a removed or local one does not', () => {
+  const t = (term: string, rest = {}) => ({ key: normalize(term), term, aliases: [], meaning: 'm', example: 'e', status: 'todo' as const, ...rest })
+  const db = { ...emptyDb(), terms: [t('Kubernetes', { id: 'ut_1' }), t('Terraform', { id: 'ut_2', status: 'removed' as const }), t('Kafka')] }
+  const text = 'We run Kubernetes with Terraform and Kafka.'
+  const once = metAgain(db, text, NOW, '2026-11-13')
+  expect(once.pending.map(p => [p.word, p.up])).toEqual([['Kubernetes', true]])
+  expect(once.pending[0]!.context).toBe('')                    // the sentence stays on this PC
+  expect(metAgain(once, text, NOW, '2026-11-13')).toBe(once)  // already on its way, and already met today
+  const sent = { ...once, pending: [] }
+  expect(metAgain(sent, text, NOW, '2026-11-13')).toBe(sent)  // sent today: not again
+  expect(metAgain(sent, text, NOW, '2026-11-14').pending.map(p => p.word)).toEqual(['Kubernetes'])
+  expect(migrate(JSON.parse(JSON.stringify(once))).met).toEqual({ kubernetes: '2026-11-13' })
+})
