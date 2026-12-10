@@ -132,7 +132,7 @@ export function emptyDb(): TermsDb {
 /** Every key already known: terms in any tab, their other names, ignored and queued candidates. */
 function seenKeys(db: TermsDb): Set<string> {
   const seen = new Set(db.ignored)
-  for (const p of db.pending) seen.add(p.key)
+  for (const p of [...db.pending, ...(db.sending ?? [])]) seen.add(p.key)
   for (const t of db.terms) {
     seen.add(t.key)
     for (const a of t.aliases) seen.add(a)
@@ -249,19 +249,20 @@ export function enqueue(db: TermsDb, text: string, now: string, skip?: (word: st
 export function metAgain(db: TermsDb, text: string, now: string, day: string, skip?: (word: string) => boolean, project?: string): TermsDb {
   // The member's own terms are matched by name, not by candidate shape: a plain word ("Kubernetes") is never a candidate
   const body = prose(text)
-  const going = new Set(db.pending.map(p => p.key))
-  const met = { ...db.met }
+  const going = new Set([...db.pending, ...(db.sending ?? [])].map(p => p.key))
+  // only today's stamps matter; older days drop out here, so the map never outgrows one day of terms
+  const met = Object.fromEntries(Object.entries(db.met ?? {}).filter(([, d]) => d === day))
   const up: Pending[] = []
   // ponytail: one scan of the answer per held term; build one matcher when a member holds tens of thousands
   for (const t of db.terms) {
     if (!t.id || t.status === 'removed' || met[t.key] === day || going.has(t.key) || skip?.(t.term)) continue
     if (![t.term, ...t.aliases].some(name => hasName(body, name))) continue
-    met[t.key] = day
     going.add(t.key)
     up.push({ word: t.term, key: t.key, context: '', seen: now, up: true, ...(project ? { p: project } : {}) })
   }
-  const room = MAX_PENDING - db.pending.length
-  return up.length && room > 0 ? { ...db, met, pending: [...db.pending, ...up.slice(0, room)] } : db
+  const queued = up.slice(0, Math.max(0, MAX_PENDING - db.pending.length))
+  for (const p of queued) met[p.key] = day     // a term the full queue left out is tried again by the next answer
+  return queued.length ? { ...db, met, pending: [...db.pending, ...queued] } : db
 }
 
 /** A full batch is waiting, or the oldest candidate has waited long enough (a day for the local judge). */
@@ -388,28 +389,37 @@ async function dbPath($: EngineInterface): Promise<string> {
 /** Older files carried `isDone` instead of `status`, and no queue. */
 type StoredTerm = Omit<Term, 'status'> & { status?: Status; isDone?: boolean }
 
-export function migrate(raw: { terms?: StoredTerm[]; ignored?: string[]; pending?: Pending[]; cloud?: Cloud; account?: string; uploadAsked?: string; met?: Record<string, string> }): TermsDb {
+type StoredDb = { terms?: StoredTerm[]; ignored?: string[]; pending?: Pending[]; sending?: Pending[]; cloud?: Cloud; account?: string; uploadAsked?: string; met?: Record<string, string> }
+
+export function migrate(raw: StoredDb | null): TermsDb {
+  // a hand-edited or half-written file: entries without their text are dropped, not let throw on every load
+  const list = <T,>(x: unknown, ok: (v: any) => boolean): T[] => (Array.isArray(x) ? x.filter(v => v && typeof v === 'object' && ok(v)) : [])
+  const isWord = (p: any) => typeof p.word === 'string'
+  const r: StoredDb = raw && typeof raw === 'object' ? raw : {}
   // keys written under an older normalize() take the current one; the old keys stay as names, so nothing seen is new
   const again = (keys: string[]) => [...new Set([...keys, ...keys.map(normalize)])]
-  const terms = (raw.terms ?? []).map(({ isDone, status, ...t }): Term => {
+  const terms = list<StoredTerm>(r.terms, t => typeof t.key === 'string' && typeof t.term === 'string').map(({ isDone, status, ...t }): Term => {
     const key = normalize(t.key)
     return {
       ...t,
       key,
-      aliases: again([...t.aliases, t.key]).filter(a => a !== key),
+      aliases: again([...(Array.isArray(t.aliases) ? t.aliases.filter((a: unknown) => typeof a === 'string') : []), t.key]).filter(a => a !== key),
       status: status ?? (isDone ? 'done' : 'todo'),
     }
   })
-  const pending = (raw.pending ?? []).map(p => ({ ...p, key: normalize(p.word) }))
+  const queue = (x: unknown) => list<Pending>(x, isWord).map(p => ({ ...p, key: normalize(p.word) }))
+  const pending = queue(r.pending)
+  const sending = queue(r.sending)
   return {
     version: 1,
     terms,
-    ignored: again(raw.ignored ?? []),
+    ignored: again(Array.isArray(r.ignored) ? r.ignored.filter(k => typeof k === 'string') : []),
     pending,
-    ...(raw.cloud ? { cloud: raw.cloud } : {}),
-    ...(raw.account ? { account: raw.account } : {}),
-    ...(raw.uploadAsked ? { uploadAsked: raw.uploadAsked } : {}),
-    ...(raw.met ? { met: raw.met } : {}),
+    ...(sending.length ? { sending } : {}),
+    ...(r.cloud ? { cloud: r.cloud } : {}),
+    ...(r.account ? { account: r.account } : {}),
+    ...(r.uploadAsked ? { uploadAsked: r.uploadAsked } : {}),
+    ...(r.met ? { met: r.met } : {}),
   }
 }
 
@@ -499,10 +509,11 @@ function collect($: EngineInterface, text: string): Promise<number> {
   return serial(async () => {
     const mask = (await auth($)) ? await masks($) : undefined
     if (mask?.isOff) return 0
-    const db = await load($)
+    // every await before load: another session's write in between would be lost by the save below
     const now = new Date(await $.clock.now())
-    const skip = mask && ((w: string) => isSecretLike(w) || mask.keys.has(normalize(w)))
     const names = mask && (await catalogNames($))
+    const skip = mask && ((w: string) => !isSendable(w) || mask.keys.has(normalize(w)))
+    const db = await load($)
     const asked = enqueue(db, text, now.toISOString(), skip, names, mask?.project)
     // connected: the terms the service has that this answer names again go up too
     const next = mask ? metAgain(asked, text, now.toISOString(), now.toLocaleDateString('sv'), skip, mask.project) : asked
@@ -599,6 +610,14 @@ function setStatus($: EngineInterface, key: string, status: Status): Promise<voi
 // ---------- cloud mode ----------
 
 const auth = async ($: EngineInterface) => (await $.store.get('auth')) as Auth | undefined
+
+/**
+ * A word that may leave this PC: the length the service takes, no control character, and nothing personal or secret.
+ * One word the service refuses would hold back the whole batch it rides in.
+ */
+export function isSendable(word: string): boolean {
+  return word.length >= 2 && word.length <= 40 && !/[\u0000-\u001f\u007f]/.test(word) && !PERSONAL.test(word) && !isSecretLike(word)
+}
 
 /** A key or token, not a word: known prefixes, or a long string too random to be a name (a long plain word such as "Electroencephalography" has no digit and no capital inside). */
 // An e-mail, an IP, a phone or an id number never becomes a candidate: one starts with a letter and holds no @ or dot.
@@ -1021,36 +1040,60 @@ async function call($: EngineInterface, server: string, method: string, path: st
   })
   let data = {}
   try {
-    data = JSON.parse(r.text)
+    const parsed = JSON.parse(r.text)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed
   } catch {
     // a 304 or a proxy's error page has no JSON; the status says enough
   }
   return { status: r.status, data }
 }
 
-// The access token lives 15 minutes and only in memory.
-let access: { token: string; until: number } | undefined
+// The access token lives 15 minutes, shared by this PC's sessions through the store. Only the lead session talks to
+// the server (tick, or a role taken by hand), so one session renews it: the refresh token turns over on each use, and
+// the same one sent twice signs the whole PC out (theft guard).
+type Access = { token: string; until: number }
+const SETTLE_MS = 400
+
+/** Takes a role in the store: writes this session's id, waits for any other session that wrote at the same moment, reads back. */
+async function claim($: EngineInterface, key: string, until: number): Promise<boolean> {
+  await $.store.set(key, { id: ME, until })
+  await $.clock.sleep(SETTLE_MS)
+  return ((await $.store.get(key)) as { id?: string } | undefined)?.id === ME
+}
+
+/** A live access token, renewed when it ran out. A Reply when the server would not renew; undefined when signed out. */
+async function accessToken($: EngineInterface): Promise<Access | Reply | undefined> {
+  const have = (await $.store.get('access')) as Access | undefined
+  if (have && have.until > Date.now()) return have
+  const a = await auth($)
+  if (!a?.refresh) return undefined
+  const r = await call($, a.server, 'POST', '/auth/refresh', { refresh_token: a.refresh })
+  if (r.status === 401) {
+    // the queue stays; the member logs in again
+    await $.store.set('auth', { ...a, refresh: '' })
+    $.ui.toast(tr('disconnected'))
+    return undefined
+  }
+  const ok = r.status === 200 && typeof r.data.refresh_token === 'string' && typeof r.data.access_token === 'string' && Number(r.data.expires_in) > 60
+  if (!ok) return r.status === 200 ? { status: 502, data: {} } : r // a 200 that is not the server's reply changes nothing
+  await $.store.set('auth', { ...a, refresh: r.data.refresh_token })
+  const got = { token: r.data.access_token as string, until: Date.now() + (Number(r.data.expires_in) - 60) * 1000 }
+  await $.store.set('access', got)
+  return got
+}
 
 /** A request as this PC's connection; a rejected access token is renewed once. Undefined when signed out. */
 async function authed($: EngineInterface, method: string, path: string, body?: unknown, extra?: Record<string, string>): Promise<Reply | undefined> {
   for (const isFirst of [true, false]) {
     const a = await auth($)
     if (!a?.refresh) return undefined
-    if (!access || access.until < Date.now()) {
-      const r = await call($, a.server, 'POST', '/auth/refresh', { refresh_token: a.refresh })
-      if (r.status === 401) {
-        // the queue stays; the member logs in again
-        await $.store.set('auth', { ...a, refresh: '' })
-        $.ui.toast(tr('disconnected'))
-        return undefined
-      }
-      if (r.status !== 200) return r
-      await $.store.set('auth', { ...a, refresh: r.data.refresh_token })
-      access = { token: r.data.access_token, until: Date.now() + (r.data.expires_in - 60) * 1000 }
-    }
-    const r = await call($, a.server, method, path, body, access.token, extra)
+    const tok = await accessToken($)
+    if (!tok) return undefined
+    if (!('token' in tok)) return tok
+    const r = await call($, a.server, method, path, body, tok.token, extra)
     if (r.status !== 401 || !isFirst) return r
-    access = undefined
+    const cur = (await $.store.get('access')) as Access | undefined
+    if (cur?.token === tok.token) await $.store.delete('access')
   }
   return undefined
 }
@@ -1095,8 +1138,12 @@ const ME = Math.random().toString(36).slice(2)
 async function isLead($: EngineInterface, isForced = false): Promise<boolean> {
   const lead = (await $.store.get('lead')) as { id: string; until: number } | undefined
   if (!isForced && lead && lead.id !== ME && lead.until > Date.now()) return false
-  await $.store.set('lead', { id: ME, until: Date.now() + LEAD_MS })
-  return true
+  if (isForced || (lead?.id === ME && lead.until > Date.now())) {
+    await $.store.set('lead', { id: ME, until: Date.now() + LEAD_MS })
+    return true
+  }
+  // sessions that start or wake together would all take the role: the last write wins and the others step back
+  return claim($, 'lead', Date.now() + LEAD_MS)
 }
 
 let fails = 0
@@ -1128,38 +1175,52 @@ export function attachIds(db: TermsDb, ids: readonly { k: string; id: string; pe
   }
 }
 
-/** Sends one batch of waiting candidates. It leaves the file first, so no session sends it twice, and goes back when the send fails. */
+/**
+ * Sends one batch of waiting candidates. The batch moves from `pending` to `sending` and stays there until the server
+ * answers, so a send whose reply was lost goes again exactly as it was, under the same key, and is counted once.
+ */
 async function flush($: EngineInterface, isForced = false): Promise<void> {
-  if (Date.now() < retryAt) return
+  // the engine's clock, as every other wait here: the next try comes when that clock says so
+  const now = await $.clock.now()
+  if (now < retryAt) return
   const batch = await serial(async () => {
     const db = await load($)
-    if (!db.cloud || db.cloud.notice || db.pending.length === 0) return []
-    if (!isForced && !due(db, await $.clock.now(), SEND_MIN, SEND_WAIT_MS)) return []
-    await save($, { ...db, pending: db.pending.slice(BATCH) })
-    return db.pending.slice(0, BATCH)
+    if (!db.cloud || db.cloud.notice) return []
+    if (db.sending?.length) return db.sending
+    if (db.pending.length === 0 || (!isForced && !due(db, now, SEND_MIN, SEND_WAIT_MS))) return []
+    const sending = db.pending.slice(0, BATCH)
+    await save($, { ...db, pending: db.pending.slice(BATCH), sending })
+    return sending
   })
   if (batch.length === 0) return
-  const hold = (notice?: string) =>
+  const sent = new Set(batch.map(p => p.key))
+  /** The batch is answered: its words are never sent again. */
+  const settle = (ids: readonly { k: string; id: string; pending?: boolean }[] = []) =>
     serial(async () => {
-      const db = putBack(await load($), batch)
-      await save($, notice && db.cloud ? { ...db, cloud: { ...db.cloud, notice } } : db)
+      const { sending, ...db } = await load($)
+      const rest = (sending ?? []).filter(p => !sent.has(p.key))
+      await save($, attachIds({ ...db, ...(rest.length ? { sending: rest } : {}), ignored: [...db.ignored, ...sent].slice(-MAX_IGNORED) }, ids))
     })
+  const hold = (notice?: string) =>
+    notice
+      ? serial(async () => {
+          const db = await load($)
+          if (db.cloud) await save($, { ...db, cloud: { ...db.cloud, notice } })
+        })
+      : Promise.resolve()
   let r: Reply | undefined
   try {
     r = await authed($, 'POST', '/ingest', { at: new Date().toISOString(), lang, items: batch.map(p => ({ t: p.word, n: 1, s: p.seen, ...(p.p ? { p: p.p } : {}) })) }, { 'Idempotency-Key': await batchKey(batch) })
   } catch (err) {
     await hold()
-    retryAt = Date.now() + Math.min(MAX_RETRY_MS, 1000 * 2 ** fails++)
+    retryAt = (await $.clock.now()) + Math.min(MAX_RETRY_MS, 1000 * 2 ** fails++)
     throw err
   }
   if (r?.status === 200) {
     fails = 0
     // sent words are never sent again; the glossary comes back through sync
     const ids = Array.isArray(r.data.ids) ? (r.data.ids as { k: string; id: string; pending?: boolean }[]) : []
-    await serial(async () => {
-      const db = await load($)
-      await save($, attachIds({ ...db, ignored: [...db.ignored, ...batch.map(p => p.key)].slice(-MAX_IGNORED) }, ids))
-    })
+    await settle(ids)
     // rows the server already had moved with this send, so the next sync brings them
     if (r.data.known?.length || ids.some(x => !x.pending)) syncNow = true
     if (r.data.queued) syncAt = Math.max(syncAt, (await $.clock.now()) + (Number(r.data.ready_in_ms) || SYNC_MS))
@@ -1167,8 +1228,9 @@ async function flush($: EngineInterface, isForced = false): Promise<void> {
   }
   if (r?.status === 403 && r.data.type === 'plan_limit') return hold(tr('full'))
   if (r?.status === 426) return hold(tr('update_needed'))
-  await hold()
-  if (r) retryAt = Date.now() + Math.max(Number(r.data.retry_after_ms) || 0, Math.min(MAX_RETRY_MS, 1000 * 2 ** fails++))
+  // the server refuses this batch as it is (400, 413, 422): sending it again would refuse it forever
+  if (r && r.status >= 400 && r.status < 500 && r.status !== 401 && r.status !== 403 && r.status !== 408 && r.status !== 429) return settle()
+  if (r) retryAt = (await $.clock.now()) + Math.max(Number(r.data.retry_after_ms) || 0, Math.min(MAX_RETRY_MS, 1000 * 2 ** fails++))
 }
 
 /**
@@ -1281,7 +1343,9 @@ async function tick($: EngineInterface, isForced = false): Promise<number | unde
     await flush($, isForced)
     await pushStatus($)
     const isJudged = syncAt > 0 && (await $.clock.now()) >= syncAt
-    if (!isForced && !syncNow && !isJudged && !((await read($, isOpen)) && Date.now() - lastSync >= SYNC_MS)) return undefined
+    // a sync clears a hold notice (plan limit, old client), so a held queue moves again with the pane closed too
+    const isDue = Date.now() - lastSync >= SYNC_MS && (!!cloudInfo?.notice || (await read($, isOpen)))
+    if (!isForced && !syncNow && !isJudged && !isDue) return undefined
     const changed = await sync($)
     if (changed !== undefined) {
       syncNow = false
@@ -1311,7 +1375,7 @@ async function login($: EngineInterface, server: string): Promise<string> {
             return void $.ui.toast(tr('connect_failed'))
           }
           await $.store.set('auth', { server, refresh: t.data.refresh_token })
-          access = { token: t.data.access_token, until: Date.now() + (t.data.expires_in - 60) * 1000 }
+          await $.store.set('access', { token: t.data.access_token, until: Date.now() + (Number(t.data.expires_in) - 60) * 1000 })
           await serial(async () => save($, { ...(await load($)), cloud: { server } }))
           $.ui.toast(tr('connected'))
           await tick($, true)
@@ -1348,7 +1412,7 @@ async function logout($: EngineInterface): Promise<string> {
   await isLead($, true)
   await authed($, 'POST', '/auth/logout', {}).catch(() => undefined) // offline: the token still ends here, and expires there
   await $.store.delete('auth')
-  access = undefined
+  await $.store.delete('access')
   catalog = undefined
   useLocal()
   await serial(async () => {

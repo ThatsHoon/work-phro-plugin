@@ -49,6 +49,8 @@ export type TermsDb = {
   ignored: string[]
   /** oldest first */
   pending: Pending[]
+  /** cloud mode: the batch sent and not yet answered; it goes again as it is, so the server counts it once */
+  sending?: Pending[]
   /** present while this PC is connected to the service (cloud mode) */
   cloud?: Cloud
   /** the account the terms with an id belong to; kept after logout, so another account's login starts clean */

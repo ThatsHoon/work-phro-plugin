@@ -3,7 +3,7 @@ import type { TestBody } from 'claude-code/testing'
 
 import type { Remote, Term } from '../types'
 import {
-  applyRemote, attachIds, batchKey, candidates, emptyDb, enqueue, isSecretLike, localOnly, maskKeys, migrate, normalize, projectName, putBack, SEND_WAIT_MS, upload, uploadAsk,
+  applyRemote, attachIds, batchKey, candidates, emptyDb, enqueue, isSecretLike, isSendable, localOnly, maskKeys, migrate, normalize, projectName, putBack, SEND_WAIT_MS, upload, uploadAsk,
 } from './register'
 
 const NOW = '2026-11-15T00:00:00.000Z'
@@ -351,4 +351,79 @@ test('a file written under the old key rule takes the new keys and still knows t
   expect(db.ignored).toEqual(['コンピューター', 'コンピュータ'])
   expect(db.pending[0]!.key).toBe('strasse')
   expect(migrate(db)).toEqual(db)
+})
+
+test('only words the service takes leave the PC: no e-mail, phone or address, nothing over 40 characters, no control character', () => {
+  for (const w of ['LoRA', 'beam search', '전환율']) expect(isSendable(w)).toBe(true)
+  for (const w of ['kim.minsu@acme.com', '010-1234-5678', '192.168.0.1', 'a'.repeat(41), 'tab\there', 'x', 'sk-abc123']) expect(isSendable(w)).toBe(false)
+})
+
+test('a file with broken entries still loads: they are dropped, not let throw on every load', () => {
+  expect(migrate(null).terms).toEqual([])
+  const db = migrate({ terms: [{ key: 'rag', term: 'RAG' } as never, { term: 'no key' } as never], pending: [{ key: 'x' } as never, { word: 'LoRA', key: '', context: '', seen: NOW }], ignored: ['a', 3 as never] })
+  expect(db.terms.map(t => [t.term, t.aliases])).toEqual([['RAG', []]])
+  expect(db.pending.map(p => p.key)).toEqual(['lora'])
+  expect(db.ignored).toEqual(['a'])
+})
+
+test('a send whose reply was lost goes again as it was, under the same key; a batch the server refuses is dropped', async ($, on) => {
+  mock.store(on)
+  const clock = mock.clock(on)
+  const files = new Map<string, string>()
+  const ingests: { key: string; words: string[] }[] = []
+  const replies = [503, 200, 400]
+  on('command.register', () => ({ value: { command: 'phro-learn' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/w' }) as never)
+  on('turn.complete', () => ({ text: '' }) as never)
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.invalidate', () => ({ value: undefined }) as never)
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home' : undefined }))
+  on('fs.stat', (_, e) => {
+    if (!files.has(e.path)) throw new Error('ENOENT')
+    return { value: { mtimeMs: files.get(e.path)!.length, size: 1, isFile: true, isDirectory: false } } as never
+  })
+  on('fs.read', (_, e) => {
+    if (!files.has(e.path)) throw new Error('ENOENT')
+    return { value: files.get(e.path)! }
+  })
+  on('fs.write', (_, e) => {
+    files.set(e.path, e.text)
+    return { value: undefined }
+  })
+  on('http.fetch', (_, e) => {
+    const path = e.url.replace('http://localhost:8000/v1', '')
+    const reply = (status: number, data: unknown) => ({ value: { status, ok: status < 300, headers: {}, text: JSON.stringify(data) } })
+    if (path === '/auth/device/code') return reply(200, { device_code: 'dc', user_code: 'KQ7M-XR2P', verification_uri: 'http://localhost:8000/settings', expires_in: 600, interval: 5 })
+    if (path === '/auth/device/token') return reply(200, { access_token: 'at', refresh_token: 'rt', expires_in: 900 })
+    if (path === '/client/bootstrap') return reply(200, { plan: 'free', blur: { unlock_left: null }, ingest: true, locale: 'ko', names: { etag: 'h-1' } })
+    if (path === '/ingest') {
+      const body = JSON.parse(e.init!.body as string)
+      ingests.push({ key: (e.init!.headers as Record<string, string>)['Idempotency-Key']!, words: body.items.map((i: { t: string }) => i.t) })
+      const status = replies.shift() ?? 200
+      return reply(status, status === 200 ? { known: [], ids: [], queued: body.items.length, ready_in_ms: 100_000 } : { type: 'x' })
+    }
+    return reply(200, { items: [], next: 'c1' })
+  })
+  const db = () => JSON.parse([...files.values()][0]!)
+
+  await $.session.start({ cwd: '/w', surface: 'desktop', isInteractive: true })
+  await $.command.run({ command: 'phro-learn', args: 'login http://localhost:8000' } as never)
+  await clock.advance(5000)
+  await $.turn.complete({ reason: 'answer', answer: '이 구조는 LoRA 와 beam search 를 씁니다. 담당은 **kim.minsu@acme.com** 입니다.' } as never)
+  await clock.advance(SEND_WAIT_MS + 20000)
+  expect(ingests).toHaveLength(1) // 503: no reply the PC can trust
+  await $.turn.complete({ reason: 'answer', answer: '여기에 RAG 를 더합니다.' } as never)
+  await clock.advance(SEND_WAIT_MS + 20000)
+  expect(ingests[1]).toEqual(ingests[0]) // the same batch and key, without the word queued meanwhile
+  expect(ingests[0]!.words).toEqual(['LoRA', 'beam search'])
+  expect(db().sending).toBeUndefined()
+  await clock.advance(SEND_WAIT_MS + 20000)
+  expect(ingests[2]!.words).toEqual(['RAG']) // 400: refused as it is, so it is dropped, not sent forever
+  expect(ingests[2]!.key).not.toBe(ingests[0]!.key)
+  await clock.advance(SEND_WAIT_MS + 20000)
+  expect(ingests).toHaveLength(3)
+  expect(db().sending).toBeUndefined()
+  expect(db().ignored).toContain('rag')
+  expect(JSON.stringify(ingests)).not.toContain('acme')
 })
